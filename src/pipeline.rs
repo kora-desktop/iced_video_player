@@ -130,7 +130,7 @@ impl Pipeline for VideoPipeline {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_video_player pipeline layout"),
-            bind_group_layouts: &[&bg0_layout],
+            bind_group_layouts: &[Some(&bg0_layout)],
             immediate_size: 0,
         });
 
@@ -237,6 +237,7 @@ impl VideoPipeline {
                 format: format.y_format(),
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
 
             let texture_uv = device.create_texture(&wgpu::TextureDescriptor {
@@ -252,6 +253,7 @@ impl VideoPipeline {
                 format: format.uv_format(),
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
 
             let view_y = texture_y.create_view(&wgpu::TextureViewDescriptor {
@@ -264,6 +266,7 @@ impl VideoPipeline {
                 base_array_layer: 0,
                 array_layer_count: None,
                 usage: None,
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             });
 
             let view_uv = texture_uv.create_view(&wgpu::TextureViewDescriptor {
@@ -276,6 +279,7 @@ impl VideoPipeline {
                 base_array_layer: 0,
                 array_layer_count: None,
                 usage: None,
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             });
 
             let instances = device.create_buffer(&wgpu::BufferDescriptor {
@@ -394,6 +398,7 @@ impl VideoPipeline {
         sample: gst::Sample,
     ) -> bool {
         use iced_wgpu::wgpu::hal::vulkan as vk_hal;
+        use std::os::unix::io::{FromRawFd, OwnedFd};
 
         // FdGuard ensures fds are closed on any early return.
         // .take() transfers ownership to Vulkan import below.
@@ -424,6 +429,7 @@ impl VideoPipeline {
             format: format.y_format(),
             usage: wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         let import_uv_desc = wgpu::TextureDescriptor {
@@ -439,6 +445,7 @@ impl VideoPipeline {
             format: format.uv_format(),
             usage: wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         // GPU-local textures that persist for rendering.
@@ -451,6 +458,7 @@ impl VideoPipeline {
             format: format.y_format(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         let gpu_uv_desc = wgpu::TextureDescriptor {
@@ -462,6 +470,7 @@ impl VideoPipeline {
             format: format.uv_format(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         // Convert wgpu TextureDescriptor to HAL TextureDescriptor for import.
@@ -475,6 +484,7 @@ impl VideoPipeline {
             usage: wgpu::TextureUses::COPY_SRC,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
+            texture_binding_view_dimension: None,
         };
 
         let hal_uv_desc = wgpu::hal::TextureDescriptor {
@@ -487,32 +497,7 @@ impl VideoPipeline {
             usage: wgpu::TextureUses::COPY_SRC,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
-        };
-
-        // A plane at offset 0 gets a dedicated allocation sized by the image;
-        // one further in is bound into an allocation of the whole DMA-BUF.
-        // `stride × rows` past the offset is not enough for a tiled plane,
-        // whose rows are padded out to whole tiles.
-        let y_plane_info = vk_hal::DmaBufPlaneInfo {
-            drm_modifier: planes.drm_modifier,
-            stride: planes.y_stride,
-            offset: planes.y_offset,
-            total_size: if planes.y_offset > 0 {
-                planes.y_size
-            } else {
-                0
-            },
-        };
-
-        let uv_plane_info = vk_hal::DmaBufPlaneInfo {
-            drm_modifier: planes.drm_modifier,
-            stride: planes.uv_stride,
-            offset: planes.uv_offset,
-            total_size: if planes.uv_offset > 0 {
-                planes.uv_size
-            } else {
-                0
-            },
+            texture_binding_view_dimension: None,
         };
 
         trace!(
@@ -540,9 +525,11 @@ impl VideoPipeline {
             // .take() transfers fd ownership to Vulkan; on failure Vulkan
             // consumes it internally, so FdGuard must not close it.
             let hal_tex_y = match hal_device_guard.texture_from_dmabuf_fd(
-                y_guard.take(),
+                OwnedFd::from_raw_fd(y_guard.take()),
                 &hal_y_desc,
-                &y_plane_info,
+                planes.drm_modifier,
+                planes.y_stride.into(),
+                planes.y_offset.into(),
             ) {
                 Ok(t) => t,
                 Err(e) => {
@@ -553,9 +540,11 @@ impl VideoPipeline {
             };
 
             let hal_tex_uv = match hal_device_guard.texture_from_dmabuf_fd(
-                uv_guard.take(),
+                OwnedFd::from_raw_fd(uv_guard.take()),
                 &hal_uv_desc,
-                &uv_plane_info,
+                planes.drm_modifier,
+                planes.uv_stride.into(),
+                planes.uv_offset.into(),
             ) {
                 Ok(t) => t,
                 Err(e) => {
@@ -566,10 +555,18 @@ impl VideoPipeline {
             };
 
             // Wrap HAL textures into wgpu public Texture objects.
-            let imported_y =
-                device.create_texture_from_hal::<vk_hal::Api>(hal_tex_y, &import_y_desc);
-            let imported_uv =
-                device.create_texture_from_hal::<vk_hal::Api>(hal_tex_uv, &import_uv_desc);
+            let imported_y = device.create_texture_from_hal::<vk_hal::Api>(
+                hal_tex_y,
+                &import_y_desc,
+                wgpu::TextureUses::UNINITIALIZED,
+                true,
+            );
+            let imported_uv = device.create_texture_from_hal::<vk_hal::Api>(
+                hal_tex_uv,
+                &import_uv_desc,
+                wgpu::TextureUses::UNINITIALIZED,
+                true,
+            );
 
             (imported_y, imported_uv)
         };
@@ -764,6 +761,7 @@ impl VideoPipeline {
             usage: wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
+            texture_binding_view_dimension: None,
         };
 
         let hal_uv_desc = wgpu::hal::TextureDescriptor {
@@ -780,6 +778,7 @@ impl VideoPipeline {
             usage: wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
+            texture_binding_view_dimension: None,
         };
 
         // wgpu public descriptors for create_texture_from_hal.
@@ -792,6 +791,7 @@ impl VideoPipeline {
             format: format.y_format(),
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         let gpu_uv_desc = wgpu::TextureDescriptor {
@@ -803,6 +803,7 @@ impl VideoPipeline {
             format: format.uv_format(),
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         // Create and export via Vulkan HAL.
@@ -815,52 +816,45 @@ impl VideoPipeline {
                 }
             };
 
-            let hal_tex_y = match hal_device_guard.create_exportable_texture(&hal_y_desc) {
-                Ok(t) => t,
+            // Each plane goes to wgpu as soon as it exists, so a failure on
+            // the second frees the first when its texture drops.
+            let y = match crate::export::create(&hal_device_guard, &hal_y_desc) {
+                Ok(y) => y,
                 Err(e) => {
                     warn!(error = ?e, "Failed to create exportable Y texture");
                     return None;
                 }
             };
+            let texture_y = device.create_texture_from_hal::<vk_hal::Api>(
+                y.texture,
+                &gpu_y_desc,
+                wgpu::TextureUses::UNINITIALIZED,
+                true,
+            );
 
-            let y_export = match hal_device_guard.export_texture_memory_fd(&hal_tex_y) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!(error = ?e, "Failed to export Y texture FD");
-                    return None;
-                }
-            };
-
-            let hal_tex_uv = match hal_device_guard.create_exportable_texture(&hal_uv_desc) {
-                Ok(t) => t,
+            let uv = match crate::export::create(&hal_device_guard, &hal_uv_desc) {
+                Ok(uv) => uv,
                 Err(e) => {
                     warn!(error = ?e, "Failed to create exportable UV texture");
                     // Close the already-exported Y fd.
-                    libc::close(y_export.fd);
+                    libc::close(y.fd);
                     return None;
                 }
             };
-
-            let uv_export = match hal_device_guard.export_texture_memory_fd(&hal_tex_uv) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!(error = ?e, "Failed to export UV texture FD");
-                    libc::close(y_export.fd);
-                    return None;
-                }
-            };
-
-            let texture_y = device.create_texture_from_hal::<vk_hal::Api>(hal_tex_y, &gpu_y_desc);
-            let texture_uv =
-                device.create_texture_from_hal::<vk_hal::Api>(hal_tex_uv, &gpu_uv_desc);
+            let texture_uv = device.create_texture_from_hal::<vk_hal::Api>(
+                uv.texture,
+                &gpu_uv_desc,
+                wgpu::TextureUses::UNINITIALIZED,
+                true,
+            );
 
             let exported = ExportedPlanes {
-                y_fd: y_export.fd,
-                y_size: y_export.size,
-                y_stride: y_export.row_pitch,
-                uv_fd: uv_export.fd,
-                uv_size: uv_export.size,
-                uv_stride: uv_export.row_pitch,
+                y_fd: y.fd,
+                y_size: y.size,
+                y_stride: y.row_pitch,
+                uv_fd: uv.fd,
+                uv_size: uv.size,
+                uv_stride: uv.row_pitch,
             };
 
             (texture_y, texture_uv, exported)

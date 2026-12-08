@@ -163,14 +163,14 @@ impl Frame {
         // A VideoMeta offset counts from the start of the BUFFER, which may
         // span one DMA-BUF per plane: each plane is imported from the memory
         // that holds it, at its offset within that memory's fd.
-        let plane = |offset: usize| -> Option<(RawFd, u32, u64)> {
+        let plane = |offset: usize| -> Option<(RawFd, u32)> {
             let (range, skip) = buffer.find_memory(offset..offset + 1)?;
             let mem = buffer.peek_memory(range.start);
             let fd = mem.downcast_memory_ref::<DmaBufMemory>()?.fd();
-            Some((fd, (mem.offset() + skip) as u32, fd_size(fd)))
+            Some((fd, (mem.offset() + skip) as u32))
         };
-        let (fd0, y_offset, y_size) = plane(*offsets.first()?)?;
-        let (fd1, uv_offset, uv_size) = plane(*offsets.get(1)?)?;
+        let (fd0, y_offset) = plane(*offsets.first()?)?;
+        let (fd1, uv_offset) = plane(*offsets.get(1)?)?;
 
         // Parse DRM modifier from caps drm-format field: "NV12:0x..."
         let drm_modifier = self
@@ -194,8 +194,6 @@ impl Frame {
             uv_stride,
             y_offset,
             uv_offset,
-            y_size,
-            uv_size,
         })
     }
 
@@ -235,19 +233,6 @@ pub(crate) struct DmaBufPlanes {
     pub y_offset: u32,
     /// Byte offset of UV plane within its DMA-BUF.
     pub uv_offset: u32,
-    /// Size of the DMA-BUF holding the Y plane. A plane that does not start
-    /// at 0 is bound into an allocation of the whole buffer, and a tiled
-    /// plane can need more than `stride × rows` of it.
-    pub y_size: u64,
-    /// Size of the DMA-BUF holding the UV plane.
-    pub uv_size: u64,
-}
-
-/// A DMA-BUF's size: where `SEEK_END` lands.
-fn fd_size(fd: RawFd) -> u64 {
-    let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
-    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
-    size.max(0) as u64
 }
 
 /// RAII wrapper for a raw file descriptor. Closes the fd on drop.
