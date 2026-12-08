@@ -15,6 +15,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video::VideoMeta;
 use iced_wgpu::wgpu;
 use iced_wgpu::wgpu::hal::vulkan as vk_hal;
+use std::os::unix::io::{FromRawFd, OwnedFd};
 
 const ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
@@ -100,35 +101,36 @@ fn main() {
     println!("CPU mapped {} bytes", cpu_data.len());
 
     // ── wgpu: create headless Vulkan device ─────────────────────────────
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
 
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("No Vulkan adapter found");
 
     println!("GPU: {}", adapter.get_info().name);
 
-    let features = adapter.features();
-    assert!(
-        features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
-        "Adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
-    );
-
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("dmabuf_verify"),
-        required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         trace: wgpu::Trace::Off,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         ..Default::default()
     }))
     .expect("Failed to create device");
+
+    // wgpu turns the DMA-BUF extensions on wherever the driver has them.
+    let has_dma_buf = unsafe { device.as_hal::<vk_hal::Api>() }.is_some_and(|hal| {
+        hal.enabled_device_extensions()
+            .contains(&ash::ext::external_memory_dma_buf::NAME)
+    });
+    assert!(has_dma_buf, "device lacks VK_EXT_external_memory_dma_buf");
 
     // ── Test Y plane (direct readback) ─────────────────────────────────
     println!("\n=== Y Plane: Direct Import Readback ===");
@@ -140,7 +142,6 @@ fn main() {
         height,
         y_stride,
         y_offset,
-        0, // total_size=0 → dedicated allocation
         wgpu::TextureFormat::R8Unorm,
         1, // bytes per pixel
         cpu_data,
@@ -151,7 +152,6 @@ fn main() {
     println!("\n=== UV Plane: Direct Import Readback ===");
     let uv_w = width / 2;
     let uv_h = height / 2;
-    let uv_total_size = uv_offset as u64 + uv_stride as u64 * uv_h as u64;
     let uv_result = test_plane_import(
         &device,
         &queue,
@@ -160,7 +160,6 @@ fn main() {
         uv_h,
         uv_stride,
         uv_offset,
-        uv_total_size,
         wgpu::TextureFormat::Rg8Unorm,
         2, // bytes per pixel
         cpu_data,
@@ -177,7 +176,6 @@ fn main() {
         height,
         y_stride,
         y_offset,
-        0,
         wgpu::TextureFormat::R8Unorm,
         1,
         cpu_data,
@@ -193,7 +191,6 @@ fn main() {
         uv_h,
         uv_stride,
         uv_offset,
-        uv_total_size,
         wgpu::TextureFormat::Rg8Unorm,
         2,
         cpu_data,
@@ -258,7 +255,6 @@ fn test_plane_import(
     tex_height: u32,
     stride: u32,
     offset: u32,
-    total_size: u64,
     format: wgpu::TextureFormat,
     bpp: u32,
     cpu_data: &[u8],
@@ -281,6 +277,7 @@ fn test_plane_import(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
 
     // HAL texture descriptor
@@ -294,13 +291,7 @@ fn test_plane_import(
         usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: vec![],
-    };
-
-    let plane_info = vk_hal::DmaBufPlaneInfo {
-        drm_modifier: 0,
-        stride,
-        offset,
-        total_size,
+        texture_binding_view_dimension: None,
     };
 
     println!(
@@ -310,9 +301,20 @@ fn test_plane_import(
     let texture = unsafe {
         let guard = device.as_hal::<vk_hal::Api>().expect("Not a Vulkan device");
         let hal_tex = guard
-            .texture_from_dmabuf_fd(fd, &hal_desc, &plane_info)
+            .texture_from_dmabuf_fd(
+                OwnedFd::from_raw_fd(fd),
+                &hal_desc,
+                0,
+                stride.into(),
+                offset.into(),
+            )
             .unwrap_or_else(|e| panic!("{label} DMA-BUF import failed: {e:?}"));
-        device.create_texture_from_hal::<vk_hal::Api>(hal_tex, &wgpu_desc)
+        device.create_texture_from_hal::<vk_hal::Api>(
+            hal_tex,
+            &wgpu_desc,
+            wgpu::TextureUses::UNINITIALIZED,
+            true,
+        )
     };
 
     println!("  Import succeeded. Reading back...");
@@ -353,7 +355,9 @@ fn test_plane_import(
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let gpu_data = slice.get_mapped_range();
+    let gpu_data = slice
+        .get_mapped_range()
+        .expect("the read-back buffer is mapped");
 
     // Compare pixel by pixel
     let mut mismatches = 0u64;
@@ -440,7 +444,6 @@ fn test_plane_import_copy(
     tex_height: u32,
     stride: u32,
     offset: u32,
-    total_size: u64,
     format: wgpu::TextureFormat,
     bpp: u32,
     cpu_data: &[u8],
@@ -463,6 +466,7 @@ fn test_plane_import_copy(
         format,
         usage: wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
 
     let hal_desc = wgpu::hal::TextureDescriptor {
@@ -475,13 +479,7 @@ fn test_plane_import_copy(
         usage: wgpu::TextureUses::COPY_SRC,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: vec![],
-    };
-
-    let plane_info = vk_hal::DmaBufPlaneInfo {
-        drm_modifier: 0,
-        stride,
-        offset,
-        total_size,
+        texture_binding_view_dimension: None,
     };
 
     println!(
@@ -491,9 +489,20 @@ fn test_plane_import_copy(
     let imported = unsafe {
         let guard = device.as_hal::<vk_hal::Api>().expect("Not a Vulkan device");
         let hal_tex = guard
-            .texture_from_dmabuf_fd(fd, &hal_desc, &plane_info)
+            .texture_from_dmabuf_fd(
+                OwnedFd::from_raw_fd(fd),
+                &hal_desc,
+                0,
+                stride.into(),
+                offset.into(),
+            )
             .unwrap_or_else(|e| panic!("{label} DMA-BUF import failed: {e:?}"));
-        device.create_texture_from_hal::<vk_hal::Api>(hal_tex, &import_desc)
+        device.create_texture_from_hal::<vk_hal::Api>(
+            hal_tex,
+            &import_desc,
+            wgpu::TextureUses::UNINITIALIZED,
+            true,
+        )
     };
 
     // GPU-local texture (matches production: COPY_DST | TEXTURE_BINDING)
@@ -508,6 +517,7 @@ fn test_plane_import_copy(
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     // Copy imported → GPU (production path)
@@ -558,7 +568,9 @@ fn test_plane_import_copy(
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let gpu_data = slice.get_mapped_range();
+    let gpu_data = slice
+        .get_mapped_range()
+        .expect("the read-back buffer is mapped");
 
     // Compare
     let mut mismatches = 0u64;

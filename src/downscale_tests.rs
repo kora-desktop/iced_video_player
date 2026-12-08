@@ -51,9 +51,9 @@ fn box_third(width: u32, grey: &[u8]) -> Vec<f32> {
 
 /// Draw the frame into an `OUT`-sized target and read back its grey levels.
 fn draw_third(width: u32, height: u32, frame: &[u8]) -> Vec<u8> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
         &instance, None,
@@ -100,6 +100,7 @@ fn draw_third(width: u32, height: u32, frame: &[u8]) -> Vec<u8> {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let row = (OUT.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -152,7 +153,9 @@ fn draw_third(width: u32, height: u32, frame: &[u8]) -> Vec<u8> {
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("the GPU finished");
-    let data = slice.get_mapped_range();
+    let data = slice
+        .get_mapped_range()
+        .expect("the read-back buffer is mapped");
     (0..OUT.1 as usize)
         .flat_map(|y| {
             (0..OUT.0 as usize).map({

@@ -17,6 +17,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video::{VideoFrameExt, VideoMeta};
 use iced_wgpu::wgpu;
 use iced_wgpu::wgpu::hal::vulkan as vk_hal;
+use std::os::unix::io::{FromRawFd, OwnedFd};
 
 const ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
@@ -114,9 +115,9 @@ fn main() {
     let ref_uv = packed(1, width as usize, height as usize / 2);
 
     // wgpu on Vulkan, with DMA-BUF import.
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     // `WGPU_ADAPTER_NAME` picks another GPU than the decoder's, as a hybrid
     // laptop's renderer does.
@@ -138,18 +139,18 @@ fn main() {
         "renderer lists modifier 0x{modifier:016x} for R8 and RG8: {}",
         listed.contains(&modifier)
     );
-    assert!(
-        adapter
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
-        "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
-    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("va_dmabuf_verify"),
-        required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
         ..Default::default()
     }))
     .expect("device");
+
+    // wgpu turns the DMA-BUF extensions on wherever the driver has them.
+    let has_dma_buf = unsafe { device.as_hal::<vk_hal::Api>() }.is_some_and(|hal| {
+        hal.enabled_device_extensions()
+            .contains(&ash::ext::external_memory_dma_buf::NAME)
+    });
+    assert!(has_dma_buf, "device lacks VK_EXT_external_memory_dma_buf");
 
     let planes = [
         (
@@ -188,12 +189,7 @@ fn main() {
             (w, h),
             format,
             bpp,
-            vk_hal::DmaBufPlaneInfo {
-                drm_modifier: modifier,
-                stride: strides[i] as u32,
-                offset: plane_offset,
-                total_size: if plane_offset > 0 { fd_size(fd) } else { 0 },
-            },
+            (modifier, strides[i] as u64, u64::from(plane_offset)),
             label,
         );
         let mismatches = got
@@ -302,7 +298,7 @@ fn import_and_read(
     (width, height): (u32, u32),
     format: wgpu::TextureFormat,
     bpp: u32,
-    plane: vk_hal::DmaBufPlaneInfo,
+    (drm_modifier, stride, offset): (u64, u64, u64),
     label: &str,
 ) -> Vec<u8> {
     let fd = unsafe { libc::dup(fd) };
@@ -321,6 +317,7 @@ fn import_and_read(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     let hal_desc = wgpu::hal::TextureDescriptor {
         label: Some(label),
@@ -332,13 +329,25 @@ fn import_and_read(
         usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: vec![],
+        texture_binding_view_dimension: None,
     };
     let texture = unsafe {
         let hal = device.as_hal::<vk_hal::Api>().expect("not Vulkan");
         let raw = hal
-            .texture_from_dmabuf_fd(fd, &hal_desc, &plane)
+            .texture_from_dmabuf_fd(
+                OwnedFd::from_raw_fd(fd),
+                &hal_desc,
+                drm_modifier,
+                stride,
+                offset,
+            )
             .unwrap_or_else(|e| panic!("{label}: import failed: {e:?}"));
-        device.create_texture_from_hal::<vk_hal::Api>(raw, &desc)
+        device.create_texture_from_hal::<vk_hal::Api>(
+            raw,
+            &desc,
+            wgpu::TextureUses::UNINITIALIZED,
+            true,
+        )
     };
 
     let row = width * bpp;
@@ -366,7 +375,9 @@ fn import_and_read(
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice
+        .get_mapped_range()
+        .expect("the read-back buffer is mapped");
     (0..height as usize)
         .flat_map(|r| data[r * aligned as usize..r * aligned as usize + row as usize].to_vec())
         .collect()
