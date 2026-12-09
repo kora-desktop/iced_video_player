@@ -993,7 +993,7 @@ impl Video {
                 .unwrap_or(0),
         );
 
-        let sync_av = pipeline.has_property("av-offset", None);
+        let sync_av = pipeline.has_property("av-offset");
 
         info!(width, height, ?format, framerate, "Video negotiated");
         // Full caps (format/colorimetry/range) — handy when chroma looks wrong.
