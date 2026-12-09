@@ -38,12 +38,12 @@ iced = { git = "https://github.com/playtron-os/iced.git", default-features = fal
     "wayland",
 ] }
 iced_wgpu = { git = "https://github.com/playtron-os/iced.git" }
-gstreamer = "0.23"
-gstreamer-allocators = "0.23" # DMA-BUF memory detection
-gstreamer-app = { version = "0.23", features = ["v1_24"] } # appsink; propose_allocation for VideoMeta
-gstreamer-base = "0.23" # basesrc
-gstreamer-video = "0.23" # VideoMeta
-glib = "0.20" # gobject traits and error type
+gstreamer = "0.25"
+gstreamer-allocators = "0.25" # DMA-BUF memory detection
+gstreamer-app = { version = "0.25", features = ["v1_24"] } # appsink; propose_allocation for VideoMeta
+gstreamer-base = "0.25" # basesrc
+gstreamer-video = "0.25" # VideoMeta
+glib = "0.22" # gobject traits and error type
 tracing = "0.1"
 libc = "0.2" # dup() for DMA-BUF fd
 ash = "0.38" # the renderer's DRM modifiers and render node, through wgpu's Vulkan HAL
